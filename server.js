@@ -14,6 +14,8 @@ const tasks = new Map();
 let activeWorkflow = null;
 let logoutRecoveryRequired = false;
 let logoutRecoveryPromise = null;
+// 注销后重启 NapCat worker 时，QQ 可能崩溃并触发整个容器重启，给足等待时间。
+const LOGOUT_RESTART_TIMEOUT_MS = 60_000;
 
 const config = {
   port: numberEnv("PORT", 8787),
@@ -803,6 +805,49 @@ async function startMiniappThroughBridge(appId, ownerKey, workflow) {
   throw error;
 }
 
+// NapCat 的 CheckLoginStatus 里：isLogin = QQLoginStatus && online。
+// 刚 offline() 之后 QQLoginStatus 可能还是 true 但 online=false（此时 isOffline=true），
+// 这种状态下一轮 GetQQLoginQrcode 会报 "QQ Is Logined"。只有 isLogin=false 且
+// isOffline!==true 才说明内存里的登录标志真的清掉了，可以直接申请新二维码。
+function isLoginFlagCleared(status) {
+  return Boolean(status) && status.isLogin === false && status.isOffline !== true;
+}
+
+async function readLoginStatusSafe() {
+  try {
+    const status = await webUiCall("/QQLogin/CheckLoginStatus");
+    return status && typeof status.isLogin === "boolean" ? status : null;
+  } catch {
+    return null;
+  }
+}
+
+// 上一次注销失败后，NapCat 可能已经自己恢复（例如崩溃后容器被 Docker 重启）。
+// 这时直接读状态即可，不必、也不应该再调一次 logout。
+function markLogoutRecoveredByStatus(method) {
+  logoutRecoveryRequired = false;
+  for (const task of tasks.values()) {
+    if (task.logoutStatus === "failed") {
+      task.logoutStatus = "success";
+      task.logoutMethod = method;
+      task.logoutError = undefined;
+      task.released = true;
+    }
+  }
+  releaseWorkflow();
+}
+
+async function waitForLoginFlagCleared(timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let lastStatus = null;
+  do {
+    lastStatus = await readLoginStatusSafe();
+    if (isLoginFlagCleared(lastStatus)) return { ok: true, status: lastStatus };
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  } while (Date.now() < deadline);
+  return { ok: false, status: lastStatus };
+}
+
 async function requestNapcatLogout(taskId) {
   const result = await bridgeCall(config.bridgeLogoutPath, {
     method: "POST",
@@ -816,35 +861,39 @@ async function requestNapcatLogout(taskId) {
   // NapCat 4.18.x can tear down the native wrapper session while leaving its
   // WebUI QQLoginStatus flag set in memory. Ask NapCat to restart its worker
   // so the next QR request is accepted as a fresh login.
+  // 但只有在标志确实残留时才重启：NapCat 4.18.42 的 RestartNapCat 清理残留进程时
+  // 会向 QQ 的 GPU/Utility 子进程发 SIGTERM，有概率把 QQ 直接打崩（容器随后被
+  // Docker 重启）。标志已经被 offline() 清掉的话就跳过重启。
   if (isWebUiConfigured()) {
+    const statusAfterLogout = await readLoginStatusSafe();
+    if (isLoginFlagCleared(statusAfterLogout)) {
+      console.log("[logout] plugin logout ok; login flag already cleared, skip worker restart");
+      return { ...result, workerRestarted: false, loginFlagCleared: true };
+    }
+
+    console.log(`[logout] login flag still set after offline() (${statusAfterLogout ? JSON.stringify(statusAfterLogout) : "status unavailable"}); restarting NapCat worker`);
     try {
       await webUiCall("/QQLogin/RestartNapCat");
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      let lastStatus;
-      for (let attempt = 0; attempt < 24; attempt += 1) {
-        try {
-          lastStatus = await webUiCall("/QQLogin/CheckLoginStatus");
-          if (lastStatus?.isLogin !== true) break;
-        } catch {
-          // The worker can be briefly unavailable while it is restarting.
-        }
-        await new Promise((resolve) => setTimeout(resolve, 250));
-      }
-      if (!lastStatus || typeof lastStatus.isLogin !== "boolean") {
-        const error = new Error("NapCat worker restart status could not be verified");
-        error.payload = { logout: result };
-        throw error;
-      }
-      if (lastStatus.isLogin === true) {
-        const error = new Error("NapCat worker restart did not clear the login state");
-        error.payload = { logout: result, status: lastStatus };
-        throw error;
-      }
-      return { ...result, workerRestarted: true };
     } catch (error) {
-      if (!error.payload) error.payload = { logout: result };
+      // 重启指令可能已经发出但连接被切断（worker/容器正在重启），是否成功以轮询结果为准。
+      console.log(`[logout] RestartNapCat call did not return cleanly: ${error?.message || error}`);
+    }
+    // 重启期间容器可能整只重启（QQ 崩溃 → entrypoint 退出 → Docker 重启），
+    // WebUI 会短暂不可达，不能当成失败。给足 60 秒等它回到「未登录」状态。
+    const startedAt = Date.now();
+    const waited = await waitForLoginFlagCleared(LOGOUT_RESTART_TIMEOUT_MS);
+    if (!waited.ok) {
+      const message = waited.status
+        ? (waited.status.isLogin === true || waited.status.isOffline === true
+            ? "NapCat worker restart did not clear the login state"
+            : "NapCat worker restart status could not be verified")
+        : "NapCat worker restart status could not be verified";
+      const error = new Error(message);
+      error.payload = { logout: result, status: waited.status || undefined };
       throw error;
     }
+    console.log(`[logout] worker restart confirmed after ${Date.now() - startedAt}ms`);
+    return { ...result, workerRestarted: true, loginFlagCleared: true };
   }
   return result;
 }
@@ -957,17 +1006,18 @@ async function ensureLogoutRecovery() {
   if (!logoutRecoveryPromise) {
     logoutRecoveryPromise = (async () => {
       try {
-        const result = await requestNapcatLogout("recovery");
-        logoutRecoveryRequired = false;
-        for (const task of tasks.values()) {
-          if (task.logoutStatus === "failed") {
-            task.logoutStatus = "success";
-            task.logoutMethod = result.method || "NodeIKernelLoginService.offline";
-            task.logoutError = undefined;
-            task.released = true;
+        // 先看 NapCat 现在的状态：上一次失败后它可能已经因为崩溃重启而回到未登录，
+        // 此时不需要再调一次 logout（对已登出的会话调 logout 只会再次失败）。
+        if (isWebUiConfigured()) {
+          const status = await readLoginStatusSafe();
+          if (isLoginFlagCleared(status)) {
+            console.log("[logout] recovery: NapCat already logged out (flag cleared), clearing recovery flag without another logout");
+            markLogoutRecoveredByStatus("status-check");
+            return;
           }
         }
-        releaseWorkflow();
+        const result = await requestNapcatLogout("recovery");
+        markLogoutRecoveredByStatus(result.method || "NodeIKernelLoginService.offline");
       } catch (error) {
         const wrapped = new Error(`上一次 QQ 自动注销失败，无法开始下一位用户：${error.message}`);
         wrapped.status = 503;
