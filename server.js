@@ -810,7 +810,10 @@ async function startMiniappThroughBridge(appId, ownerKey, workflow) {
 // 这种状态下一轮 GetQQLoginQrcode 会报 "QQ Is Logined"。只有 isLogin=false 且
 // isOffline!==true 才说明内存里的登录标志真的清掉了，可以直接申请新二维码。
 function isLoginFlagCleared(status) {
-  return Boolean(status) && status.isLogin === false && status.isOffline !== true;
+  if (!status || status.isLogin !== false || status.isOffline === true) return false;
+  // OneBot 上下文尚未挂好时 selfInfo.online 可能是 undefined，isOffline 会不可靠；
+  // 这种情况用 loginPhase 兜底：仍是 ready 说明登录态没有真正清掉。
+  return String(status.loginPhase || "") !== "ready";
 }
 
 async function readLoginStatusSafe() {
